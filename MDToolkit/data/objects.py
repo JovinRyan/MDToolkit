@@ -703,6 +703,12 @@ class Frame:
 
     return np.array([x_com, y_com, z_com])
 
+  def get_avg_num_density(self):
+    vol = self.box.volume
+    types, nums = np.unique(self.types, return_counts=True)
+
+    return {self.topology.type_mapping[types[i]] : nums[i] / vol for i in range(len(types))}
+
 class Reader(ABC):
   '''
   '''
@@ -727,7 +733,7 @@ class Simulation:
   '''
   '''
 
-  def __init__(self, filepath : Path, topology : Topology, reader : type[Reader], cpp_init = True):
+  def __init__(self, filepath : Path, topology : Topology, reader : type[Reader], cpp_init = False):
     self.readers = [reader(filepath, topology, cpp_init = cpp_init)]
     self.topology = topology
     self.filepath = filepath
@@ -814,7 +820,7 @@ class LAMMPS_CustomDump_Reader(Reader):
   '''
   '''
 
-  def __init__(self, filepath : Path, topology : Topology, frame_offsets = None, filesize = None, cpp_init = True):
+  def __init__(self, filepath : Path, topology : Topology, frame_offsets = None, filesize = None, cpp_init = False):
     self.filepath = filepath
     self.topology = topology
     self._cpp_init = cpp_init
@@ -994,3 +1000,29 @@ class LAMMPS_CustomDump_Reader(Reader):
 
   def __del__(self):
     self.close()
+
+
+class InMemorySimulation(Simulation):
+  '''
+  '''
+
+  def __init__(self, filepath : Path, topology : Topology, reader : type[Reader], cpp_init = False):
+    '''
+    '''
+    self.filepath = filepath
+    self.topology = topology
+
+    with reader(filepath, topology, cpp_init = cpp_init) as r:
+      self.frames = list(r)
+
+  def __iter__(self):
+    return iter(self.frames)
+
+  def __getitem__(self, idx):
+    return self.frames[idx]
+
+  def __len__(self):
+    return len(self.frames)
+
+  def close(self):
+    pass

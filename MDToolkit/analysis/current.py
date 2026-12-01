@@ -1,52 +1,99 @@
 import os
 import numpy as np
+from collections import deque
 from tqdm.auto import tqdm
 from concurrent.futures import ProcessPoolExecutor
-from MDToolkit.data.objects import Frame, Simulation
+from MDToolkit.data.objects import Frame, Simulation, InMemorySimulation
 from MDToolkit.utils.misc_utils import get_n_even_chunks
 from MDToolkit.data.misc_objects import Volume
 from scipy.signal import savgol_filter
 
-def qv_current(frame : Frame, ions_spcs : list[str], I_vector = [1, 0, 0]):
+_readers = None 
+
+def frame_qv_current(frame : Frame, I_vector = [1, 0, 0], ion_spcs : list[str] = None):
     '''
     '''
+
     vec_idx = I_vector.index(1)
-
-    ions_types = [k for k, v in frame.topology.type_mapping.items() if v in ions_spcs]
-
-    mask = np.isin(frame.types, ions_types)
 
     if vec_idx > 2 or vec_idx < 0:
         raise ValueError("I_vector must be [1, 0, 0], [0, 1, 0], or [0, 0, 1]")
-
-    qs = frame.get_charges()[mask]
-
-    vs = frame.velocities[:, vec_idx][mask]
 
     L = frame.box.dims[vec_idx]
+    vs = frame.velocities[:, vec_idx]
 
-    return np.sum(qs*vs) / L
+    if ion_spcs is not None:
+        currents = {}
 
-def qv_current_time_averaged(simulation : Simulation, ion_spcs : list[str], I_vector = [1, 0, 0], n_averaging_blocks = 10):
+        for spc in ion_spcs:
+            ions_types = [k for k, v in frame.topology.type_mapping.items() if v == spc]
+            mask = np.isin(frame.types, ions_types)
+
+            qs = frame.get_charges()[mask]
+
+            currents[spc] = np.sum(qs * vs[mask]) / L
+
+        currents["total"] = sum(currents.values())
+
+    else:
+        qs = frame.get_charges()
+        currents = {
+            "total" : np.sum(qs * vs) / L
+        }
+
+    return currents
+
+
+def _frame_qv_worker(args):
+    frames, I_vector, ion_spcs = args
+
+    return [
+        (frame.timestep, frame_qv_current(frame, I_vector=I_vector, ion_spcs=ion_spcs))
+        for frame in frames
+    ]
+
+
+def qv_current(simulation : InMemorySimulation, I_vector = [1, 0, 0], ion_spcs : list[str] = None, n_workers = os.cpu_count() // 2, batch_size = 2000):
     '''
     '''
-    vec_idx = I_vector.index(1)
 
-    if vec_idx > 2 or vec_idx < 0:
-        raise ValueError("I_vector must be [1, 0, 0], [0, 1, 0], or [0, 0, 1]")
-    
-    I = []
-    
-    for frame in tqdm(simulation, total = len(simulation)):
-        I.append(qv_current(frame, ion_spcs, I_vector))
-    
-    I = get_n_even_chunks(I, n_averaging_blocks)
+    timesteps = []
+    currents = {
+        spc : [] for spc in ion_spcs
+    } if ion_spcs is not None else {}
 
-    I = [np.mean(chunk) for chunk in I]
+    currents["total"] = []
+
+    frame_batches = [
+        simulation.frames[i : i + batch_size]
+        for i in range(0, len(simulation), batch_size)
+    ]
+
+    tasks = [
+        (frames, I_vector, ion_spcs)
+        for frames in frame_batches
+    ]
+
+    with ProcessPoolExecutor(max_workers = n_workers) as executor:
+
+        with tqdm(total = len(simulation), desc = "Processing frames", unit = "frames") as pbar:
+
+            for results in executor.map(_frame_qv_worker, tasks):
+
+                for timestep, values in results:
+                    timesteps.append(timestep)
+
+                    for spc, value in values.items():
+                        currents[spc].append(value)
+
+                pbar.update(len(results))
 
     return {
-        "I" : np.mean(I),
-        "std" : np.std(I)
+        "timesteps" : np.asarray(timesteps),
+        **{
+            f"{spc}_current" : np.asarray(values)
+            for spc, values in currents.items()
+        }
     }
 
 def frame_ion_volume_membership(frame : Frame, ion_spcs : list[str], v1 : Volume, v_transition : Volume, v2 : Volume):
@@ -60,8 +107,6 @@ def frame_ion_volume_membership(frame : Frame, ion_spcs : list[str], v1 : Volume
     membership = np.column_stack((np.logical_and(ion_mask, v1.contains(frame.positions)), np.logical_and(ion_mask, v_transition.contains(frame.positions)), np.logical_and(ion_mask, v2.contains(frame.positions))))
 
     return membership
-
-_readers = None 
 
 def _initialize_ion_tranlocation_worker(metadata_list, topology):
 
@@ -97,7 +142,7 @@ def _frame_ion_volume_membership_worker(args):
         v2=v2
     ))
 
-def ion_translocation(simulation : Simulation, ion_spcs : list[str], v1 : Volume, v_transition : Volume, v2 : Volume, n_workers = os.cpu_count() // 2):
+def explicit_volumes_ion_translocation(simulation : Simulation, ion_spcs : list[str], v1 : Volume, v_transition : Volume, v2 : Volume, n_workers = os.cpu_count() // 2):
     '''
     '''
     metadata = simulation.metadata
@@ -203,4 +248,261 @@ def ion_translocation(simulation : Simulation, ion_spcs : list[str], v1 : Volume
         "ion_translocations": ion_translocations,
         "charge_translocation": charge_translocation,
         "cumulative_charge_translocation": np.cumsum(charge_translocation)
+    }
+
+def frame_ion_axial_pos(frame : Frame, ion_spcs : list[str], axis = [1, 0, 0]):
+    axis_idx = axis.index(1)
+    
+    ions_types = [k for k, v in frame.topology.type_mapping.items() if v in ion_spcs]
+    
+    ion_mask = np.isin(frame.types, ions_types)
+
+    ion_pos = frame.positions[ion_mask][:, axis_idx]    
+
+    return ion_pos
+
+def check_ion_translocation(ion_pos_array : np.array, disp_threshold : float, membrane_axial_pos = 0.0, reservoir_threshold = 3.0):
+
+    in_reservoir1 = [ion_pos < (membrane_axial_pos - reservoir_threshold) for ion_pos in ion_pos_array]
+    in_reservoir2 = [ion_pos > (membrane_axial_pos + reservoir_threshold) for ion_pos in ion_pos_array]
+
+    translocations = [np.zeros_like(ion_pos) for ion_pos in ion_pos_array]
+
+    axial_displacements = np.diff(ion_pos_array, axis = 0, prepend = ion_pos_array[0:1])
+    valid_displacements = np.abs(axial_displacements) < disp_threshold
+
+    for i in range(1, len(translocations)):
+        translocations[i][
+            ~in_reservoir1[i-1] & in_reservoir1[i] & valid_displacements[i]
+        ] = -1
+
+        translocations[i][
+            ~in_reservoir2[i-1] & in_reservoir2[i] & valid_displacements[i]
+        ] = 1
+
+
+    return translocations
+
+def _initialize_ion_translocation_worker(metadata_list, topology, ion_spcs, axis):
+
+    global _readers, _ion_spcs, _axis
+
+    _readers = {}
+    _ion_spcs = ion_spcs
+    _axis = axis
+
+    for metadata in metadata_list:
+
+        reader = metadata["reader"](
+            metadata["filepath"],
+            topology,
+            frame_offsets=metadata["frame_offsets"],
+            filesize=metadata["filesize"]
+        )
+
+        _readers[metadata["filepath"]] = reader
+
+
+def _frame_ion_translocation_worker(args):
+
+    filepath, idx = args
+
+    frame = _readers[filepath].read_frame(idx)
+
+    return (
+        frame.timestep,
+        frame_ion_axial_pos(frame, _ion_spcs, _axis)
+    )
+
+
+
+def ion_translocation(
+    simulation : Simulation,
+    ion_spcs : list[str],
+    axis = [1, 0, 0],
+    membrane_axial_pos = 0.0,
+    reservoir_threshold = 3.0,
+    displacement_threshold = None,
+    n_workers = os.cpu_count() // 2
+):
+    '''
+    Calculate completed ion translocations between two reservoirs.
+
+    A translocation is counted only when an ion moves from one reservoir
+    to the opposite reservoir. Movement into the membrane region does not
+    count as a translocation.
+    '''
+
+    metadata = simulation.metadata
+
+    if not isinstance(metadata, list):
+        metadata = [metadata]
+
+    n_frames = sum(len(m["frame_offsets"]) for m in metadata)
+
+    first_frame = simulation[0]
+
+    axis_idx = axis.index(1)
+
+    ion_types = [
+        k for k, v in simulation.topology.type_mapping.items()
+        if v in ion_spcs
+    ]
+
+    ion_mask = np.isin(first_frame.types, ion_types)
+
+    ion_atom_types = first_frame.types[ion_mask]
+
+    species = np.array([
+        simulation.topology.type_mapping[t]
+        for t in ion_atom_types
+    ])
+
+    charges = np.array([
+        simulation.topology.charges[t]
+        for t in ion_atom_types
+    ])
+
+    species_indices = {
+        spc: np.flatnonzero(species == spc)
+        for spc in ion_spcs
+    }
+
+    if displacement_threshold is None:
+        displacement_threshold = first_frame.box.dims[axis_idx] * 0.5
+
+    if n_workers is None or n_workers < 1:
+        n_workers = 1
+
+    timesteps = np.empty(n_frames, dtype=np.int64)
+
+    ion_translocations = {
+        spc: np.zeros(n_frames, dtype=np.int64)
+        for spc in ion_spcs
+    }
+
+    charge_translocation = np.zeros(n_frames, dtype=float)
+
+    tasks = (
+        (frame_metadata["filepath"], idx)
+        for frame_metadata, idx in simulation.iter_frame_tasks()
+    )
+
+    with ProcessPoolExecutor(
+        max_workers=n_workers,
+        initializer=_initialize_ion_translocation_worker,
+        initargs=(metadata, simulation.topology, ion_spcs, axis)
+    ) as executor:
+
+        pending = deque()
+        max_pending = 2 * n_workers
+
+        for _ in range(max_pending):
+            try:
+                pending.append(
+                    executor.submit(
+                        _frame_ion_translocation_worker,
+                        next(tasks)
+                    )
+                )
+            except StopIteration:
+                break
+
+        previous_positions = None
+        last_reservoir = None
+
+        with tqdm(
+            total=n_frames,
+            desc="Processing frames",
+            unit="frames"
+        ) as pbar:
+
+            for i in range(n_frames):
+
+                timestep, positions = pending.popleft().result()
+
+                timesteps[i] = timestep
+
+                in_reservoir1 = positions < (
+                    membrane_axial_pos - reservoir_threshold
+                )
+
+                in_reservoir2 = positions > (
+                    membrane_axial_pos + reservoir_threshold
+                )
+
+                if previous_positions is None:
+
+                    last_reservoir = np.zeros(len(positions), dtype=np.int8)
+
+                    last_reservoir[in_reservoir1] = -1
+                    last_reservoir[in_reservoir2] = 1
+
+                else:
+
+                    valid_displacements = (
+                        np.abs(positions - previous_positions)
+                        < displacement_threshold
+                    )
+
+                    frame_translocations = check_ion_translocation(
+                        np.stack((previous_positions, positions)),
+                        disp_threshold=displacement_threshold,
+                        membrane_axial_pos=membrane_axial_pos,
+                        reservoir_threshold=reservoir_threshold
+                    )[1]
+
+                    # Only count crossings into the opposite reservoir.
+                    completed_translocations = np.zeros(
+                        len(positions),
+                        dtype=np.int8
+                    )
+
+                    completed_translocations[
+                        (frame_translocations == 1) &
+                        (last_reservoir == -1)
+                    ] = 1
+
+                    completed_translocations[
+                        (frame_translocations == -1) &
+                        (last_reservoir == 1)
+                    ] = -1
+
+                    # Update reservoir history.
+                    last_reservoir[in_reservoir1] = -1
+                    last_reservoir[in_reservoir2] = 1
+
+                    for spc in ion_spcs:
+
+                        indices = species_indices[spc]
+
+                        ion_translocations[spc][i] = np.sum(
+                            completed_translocations[indices]
+                        )
+
+                    charge_translocation[i] = np.sum(
+                        completed_translocations * charges
+                    )
+
+                previous_positions = positions
+
+                try:
+                    pending.append(
+                        executor.submit(
+                            _frame_ion_translocation_worker,
+                            next(tasks)
+                        )
+                    )
+                except StopIteration:
+                    pass
+
+                pbar.update(1)
+
+    cumulative_charge_translocation = np.cumsum(charge_translocation)
+
+    return {
+        "timesteps": timesteps,
+        "ion_translocations": ion_translocations,
+        "charge_translocation": charge_translocation,
+        "cumulative_charge_translocation": cumulative_charge_translocation
     }

@@ -24,7 +24,7 @@ def lowess(x, y, window = 100, n_points : int = 1000):
     return x_smooth, y_smooth
 
 
-def savgol(x, y, window = 101, polyorder = 3, n_points : int = 1000):
+def savgol(x, y, window = 101, polyorder = 5, n_points : int = 1000):
     '''
     '''
     y_smooth = savgol_filter(y, window_length = window, polyorder = polyorder)
@@ -38,6 +38,8 @@ def savgol(x, y, window = 101, polyorder = 3, n_points : int = 1000):
 def convolve(x, y, window = 101, n_points : int = 1000):
     '''
     '''
+    window = min(window, len(y))
+
     kernel = np.ones(window) / window
 
     y_forward = np.convolve(y, kernel, mode = "same")
@@ -60,10 +62,14 @@ def kernel_gaussian(x, y, bandwidth, n_points : int = 1000):
     dx = np.mean(np.diff(x))
     sigma = bandwidth / dx
 
-    y_smooth = gaussian_filter1d(y, sigma = sigma, mode="nearest", truncate = 4.0)
+    y_smooth = gaussian_filter1d(
+        y,
+        sigma = sigma,
+        mode = "reflect",
+        truncate = 4.0,
+    )
 
     x_smooth = np.linspace(x.min(), x.max(), n_points)
-
     y_smooth = np.interp(x_smooth, x, y_smooth)
 
     return x_smooth, y_smooth

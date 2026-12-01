@@ -6,7 +6,7 @@ from MDToolkit.utils.misc_utils import get_n_even_chunks
 from MDToolkit.analysis.diffusivity import compute_msd, compute_diffusivity
 from MDToolkit.IO.write_file import export_numeric_data
 
-molarity = 1
+molarity = 2
 ensembles = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
 
 for ensemble in ensembles:

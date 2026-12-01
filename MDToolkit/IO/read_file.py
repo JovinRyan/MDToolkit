@@ -119,7 +119,7 @@ def lammps_data_file_to_frame(filepath : Path, topology : Topology = None, eleme
 
             elif line.startswith("Atoms"):
 
-                atom_style = line.split("#")[1].strip()
+                atom_style = line.split("#", maxsplit = 1)[-1].strip()
 
                 if atom_style not in atom_styles:
                     raise ValueError(f"Unsupported atom style '{atom_style}'")
@@ -153,6 +153,11 @@ def lammps_data_file_to_frame(filepath : Path, topology : Topology = None, eleme
                 in_angles = True
 
                 next(f)
+
+            elif line.startswith("Velocities"):
+                in_atoms = False
+                in_bonds = False
+                in_angles = False
 
             elif in_atoms:
 
